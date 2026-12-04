@@ -1,0 +1,39 @@
+:root {
+  /* Core Surfaces */
+  --bg-obsidian: #0b0c0e;
+  --bg-graphite: #121418;
+  --bg-slate: #171a20;
+  --bg-panel: rgba(14, 16, 20, 0.88);
+
+  /* Editorial Ink */
+  --ink-warm: #f2efe8;
+  --ink-secondary: #a8a49b;
+  --ink-muted: #706d65;
+  --ink-faint: #3c3b36;
+
+  /* Precision Accents */
+  --accent-cyan: #38e8ff;
+  --accent-cyan-dim: rgba(56, 232, 255, 0.16);
+  --accent-amber: #f5a623;
+  --accent-amber-dim: rgba(245, 166, 35, 0.16);
+  --accent-crimson: #ff5449;
+  --accent-crimson-dim: rgba(255, 84, 73, 0.16);
+
+  /* Architectural Grid & Rules */
+  --rule-hairline: rgba(242, 239, 232, 0.09);
+  --rule-strong: rgba(242, 239, 232, 0.22);
+  --grid-step: 64px;
+
+  /* Typography */
+  --font-display: 'Space Grotesk', system-ui, -apple-system, sans-serif;
+  --font-sans: 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+  /* Motion */
+  --ease-architect: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-snap: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Layout */
+  --gutter: clamp(1.25rem, 3.6vw, 3.5rem);
+  --max-width: 1480px;
+}
