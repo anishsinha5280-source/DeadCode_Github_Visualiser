@@ -1,12 +1,25 @@
 import { motion } from 'framer-motion';
 import { ArrowDown } from 'lucide-react';
-import type { RawSourceFile, RepoAnalysis } from '../engine/types';
+import type { AnalysisProgress, IngestionNotice, RawSourceFile, RepoAnalysis } from '../analysis/types';
+import type { AnalysisStatus } from '../workers/useAnalysisWorker';
 import { RepoDropzone } from './RepoDropzone';
 
 interface SectionIntroProps {
   analysis: RepoAnalysis;
   activeSampleId: string | null;
-  onAnalyzeFiles: (files: RawSourceFile[], repoName?: string) => void;
+  status: AnalysisStatus;
+  progress: AnalysisProgress;
+  workerError: string | null;
+  onAnalyzeFiles: (
+    files: RawSourceFile[],
+    options?: {
+      repoName?: string;
+      sourceKind?: RepoAnalysis['sourceKind'];
+      ingestionNotice?: IngestionNotice;
+    },
+  ) => void;
+  onAnalyzeGitHub: (repoUrl: string) => void;
+  onCancel: () => void;
   onSelectSample: (sampleId: string) => void;
   onOpenExplorer: () => void;
   onScrollToTopology: () => void;
@@ -18,7 +31,12 @@ const EASE_OUT_EXPO: [number, number, number, number] = [0.16, 1, 0.3, 1];
 export function SectionIntro({
   analysis,
   activeSampleId,
+  status,
+  progress,
+  workerError,
   onAnalyzeFiles,
+  onAnalyzeGitHub,
+  onCancel,
   onSelectSample,
   onOpenExplorer,
   onScrollToTopology,
@@ -144,7 +162,12 @@ export function SectionIntro({
             <RepoDropzone
               analysis={analysis}
               activeSampleId={activeSampleId}
+              status={status}
+              progress={progress}
+              workerError={workerError}
               onAnalyzeFiles={onAnalyzeFiles}
+              onAnalyzeGitHub={onAnalyzeGitHub}
+              onCancel={onCancel}
               onSelectSample={onSelectSample}
               onOpenExplorer={onOpenExplorer}
               reducedMotion={reducedMotion}

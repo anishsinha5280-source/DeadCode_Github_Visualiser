@@ -1,17 +1,32 @@
 import { Component, type ReactNode, useEffect, useState } from 'react';
 import { Canvas } from '@react-three/fiber';
-import { OrbitControls } from '@react-three/drei';
-import type { RepoAnalysis } from '../engine/types';
-import { ArchitectureScene } from './ArchitectureScene';
+import type {
+  ColorByMode,
+  DependencyEdge,
+  RepoAnalysis,
+  VisualizationMode,
+} from '../analysis/types';
+import { ArchitectureScene, type SceneFilterCriteria } from './ArchitectureScene';
 import { BlueprintFallback } from './BlueprintFallback';
 
 interface ArchitectureStageProps {
   analysis: RepoAnalysis;
   selectedNodeId: string | null;
+  selectedEdgeId: string | null;
   hoveredNodeId: string | null;
-  filterMode: 'all' | 'dead' | 'cycles' | 'complex';
+  visualizationMode: VisualizationMode;
+  colorBy: ColorByMode;
+  filterCriteria: SceneFilterCriteria;
+  isolateNeighborhood: boolean;
+  impactAffectedSet: Set<string> | null;
+  impactDirectSet: Set<string> | null;
+  showLabels3D: boolean;
+  showClusters3D: boolean;
+  cameraResetNonce: number;
   onHoverNode: (id: string | null) => void;
   onSelectNode: (id: string) => void;
+  onDoubleClickNode: (id: string) => void;
+  onSelectEdge: (edge: DependencyEdge | null) => void;
   reducedMotion: boolean;
   isCompactViewport: boolean;
   focusedExplorerMode: boolean;
@@ -42,17 +57,7 @@ function detectWebGL(): boolean {
   }
 }
 
-export default function ArchitectureStage({
-  analysis,
-  selectedNodeId,
-  hoveredNodeId,
-  filterMode,
-  onHoverNode,
-  onSelectNode,
-  reducedMotion,
-  isCompactViewport,
-  focusedExplorerMode,
-}: ArchitectureStageProps) {
+export default function ArchitectureStage(props: ArchitectureStageProps) {
   const [webglReady, setWebglReady] = useState<boolean>(true);
 
   useEffect(() => {
@@ -60,37 +65,18 @@ export default function ArchitectureStage({
   }, []);
 
   if (!webglReady) {
-    return <BlueprintFallback analysis={analysis} />;
+    return <BlueprintFallback analysis={props.analysis} />;
   }
 
   return (
-    <WebGLErrorBoundary fallback={<BlueprintFallback analysis={analysis} />}>
+    <WebGLErrorBoundary fallback={<BlueprintFallback analysis={props.analysis} />}>
       <Canvas
-        dpr={isCompactViewport ? [1, 1.25] : [1, 1.75]}
+        dpr={props.isCompactViewport ? [1, 1.25] : [1, 1.75]}
         camera={{ position: [0.6, 0.8, 13.5], fov: 42, near: 0.1, far: 100 }}
         gl={{ antialias: true, powerPreference: 'high-performance', alpha: false }}
         style={{ width: '100%', height: '100%', display: 'block' }}
       >
-        <ArchitectureScene
-          analysis={analysis}
-          selectedNodeId={selectedNodeId}
-          hoveredNodeId={hoveredNodeId}
-          filterMode={filterMode}
-          onHoverNode={onHoverNode}
-          onSelectNode={onSelectNode}
-          reducedMotion={reducedMotion}
-          isCompactViewport={isCompactViewport}
-          focusedExplorerMode={focusedExplorerMode}
-        />
-        {focusedExplorerMode && (
-          <OrbitControls
-            enableDamping
-            dampingFactor={0.07}
-            enablePan
-            minDistance={4}
-            maxDistance={24}
-          />
-        )}
+        <ArchitectureScene {...props} />
       </Canvas>
     </WebGLErrorBoundary>
   );

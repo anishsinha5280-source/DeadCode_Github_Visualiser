@@ -4,14 +4,34 @@ import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import Lenis from 'lenis';
 import { analyzeRepository } from './engine/analyzer';
 import { SAMPLE_REPOSITORIES } from './engine/sampleRepos';
-import type { RawSourceFile, RepoAnalysis } from './engine/types';
+import type {
+  ColorByMode,
+  DependencyEdge,
+  IngestionNotice,
+  RawSourceFile,
+  RepoAnalysis,
+  StoredSnapshotSummary,
+  VisualizationMode,
+} from './analysis/types';
+import { simulateChangeImpact } from './analysis/change-impact/impactEngine';
+import { fetchGitHubRepository } from './features/upload/githubLoader';
+import {
+  clearAllStoredSnapshots,
+  listSnapshotSummaries,
+  loadSnapshotById,
+  saveAnalysisSnapshot,
+} from './storage/indexedDb';
+import { loadPreferences, savePreferences } from './storage/preferences';
+import { useAnalysisWorker } from './workers/useAnalysisWorker';
 import { choreographyRef } from './scene/choreography';
 import { BlueprintFallback } from './scene/BlueprintFallback';
+import type { SceneFilterCriteria } from './scene/ArchitectureScene';
+import { OrbitExplorerHud } from './features/architecture-explorer/OrbitExplorerHud';
 import { TopRail } from './components/TopRail';
 import { SectionIntro } from './components/SectionIntro';
 import { SectionUnderstand } from './components/SectionUnderstand';
 import { SectionComplexity } from './components/SectionComplexity';
-import { AnalysisWorkspace } from './components/AnalysisWorkspace';
+import { AnalysisWorkspace, type WorkspaceTab } from './components/AnalysisWorkspace';
 import { SectionFinale } from './components/SectionFinale';
 
 gsap.registerPlugin(ScrollTrigger);
@@ -32,6 +52,8 @@ function lerpTuple(
 
 export function App() {
   const defaultSample = SAMPLE_REPOSITORIES[0];
+  const initialPrefs = useMemo(() => loadPreferences(), []);
+
   const [activeSampleId, setActiveSampleId] = useState<string | null>(defaultSample.id);
   const [analysis, setAnalysis] = useState<RepoAnalysis>(() =>
     analyzeRepository(defaultSample.files, defaultSample.name),
@@ -39,9 +61,34 @@ export function App() {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(
     () => analysis.nodes[0]?.id || null,
   );
+  const [selectedEdge, setSelectedEdge] = useState<DependencyEdge | null>(null);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
-  const [filterMode, setFilterMode] = useState<'all' | 'dead' | 'cycles' | 'complex'>('all');
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('topology');
   const [focusedExplorerMode, setFocusedExplorerMode] = useState(false);
+
+  const [visualizationMode, setVisualizationMode] = useState<VisualizationMode>(
+    initialPrefs.visualizationMode,
+  );
+  const [colorBy, setColorBy] = useState<ColorByMode>(initialPrefs.colorBy);
+  const [showLabels3D, setShowLabels3D] = useState<boolean>(initialPrefs.showLabels3D);
+  const [showClusters3D, setShowClusters3D] = useState<boolean>(initialPrefs.showClusters3D);
+  const [isolateNeighborhood, setIsolateNeighborhood] = useState(false);
+  const [cameraResetNonce, setCameraResetNonce] = useState(0);
+
+  const [filterCriteria, setFilterCriteria] = useState<SceneFilterCriteria>({
+    legacyFilter: 'all',
+    language: 'ALL',
+    minComplexity: 0,
+    minDependencies: 0,
+    onlySecurity: false,
+    searchQuery: '',
+  });
+
+  const [snapshots, setSnapshots] = useState<StoredSnapshotSummary[]>([]);
+  const [selectedBaselineId, setSelectedBaselineId] = useState<string>('');
+  const [baselineSnapshot, setBaselineSnapshot] = useState<RepoAnalysis | null>(null);
+
+  const worker = useAnalysisWorker();
 
   const [reducedMotion, setReducedMotion] = useState<boolean>(() =>
     typeof window !== 'undefined'
@@ -53,6 +100,32 @@ export function App() {
   );
 
   const lenisRef = useRef<Lenis | null>(null);
+
+  // Persist lightweight UI preferences
+  useEffect(() => {
+    savePreferences({
+      visualizationMode,
+      colorBy,
+      showLabels3D,
+      showClusters3D,
+    });
+  }, [visualizationMode, colorBy, showLabels3D, showClusters3D]);
+
+  // Load IndexedDB snapshot list on startup
+  useEffect(() => {
+    void listSnapshotSummaries().then(setSnapshots);
+  }, []);
+
+  // Load selected baseline snapshot from IndexedDB when changed
+  useEffect(() => {
+    if (!selectedBaselineId) {
+      setBaselineSnapshot(null);
+      return;
+    }
+    void loadSnapshotById(selectedBaselineId).then((snap) => {
+      if (snap) setBaselineSnapshot(snap);
+    });
+  }, [selectedBaselineId]);
 
   useEffect(() => {
     const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -66,7 +139,6 @@ export function App() {
     };
   }, []);
 
-  // Escape exits 3D Orbit inspect mode
   useEffect(() => {
     if (!focusedExplorerMode) return;
     const onKey = (e: KeyboardEvent) => {
@@ -76,7 +148,6 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [focusedExplorerMode]);
 
-  // Smooth scrolling via Lenis + GSAP ScrollTrigger orchestration
   useEffect(() => {
     if (reducedMotion || focusedExplorerMode) {
       lenisRef.current?.destroy();
@@ -106,7 +177,7 @@ export function App() {
     };
   }, [reducedMotion, focusedExplorerMode]);
 
-  // GSAP ScrollTrigger 3D choreography + editorial parallax timelines
+  // Preserve GSAP ScrollTrigger 3D choreography + editorial parallax timelines verbatim
   useEffect(() => {
     const ctx = gsap.context(() => {
       ScrollTrigger.create({
@@ -211,17 +282,98 @@ export function App() {
     }
   }, []);
 
-  const handleAnalyzeFiles = useCallback(
-    (files: RawSourceFile[], repoName?: string) => {
-      const result = analyzeRepository(files, repoName);
-      setActiveSampleId(null);
+  const commitAnalysisResult = useCallback(
+    async (result: RepoAnalysis, sampleId: string | null, shouldJump = true) => {
+      setActiveSampleId(sampleId);
       setAnalysis(result);
-      setFilterMode('all');
+      setFilterCriteria((prev) => ({ ...prev, legacyFilter: 'all', language: 'ALL', searchQuery: '' }));
       setSelectedNodeId(result.nodes[0]?.id || null);
+      setSelectedEdge(null);
       setHoveredNodeId(null);
-      jumpToSection('section-workspace');
+      if (shouldJump) jumpToSection('section-workspace');
+      await saveAnalysisSnapshot(result);
+      const updated = await listSnapshotSummaries();
+      setSnapshots(updated);
     },
     [jumpToSection],
+  );
+
+  const handleAnalyzeFiles = useCallback(
+    async (
+      files: RawSourceFile[],
+      options?: {
+        repoName?: string;
+        sourceKind?: RepoAnalysis['sourceKind'];
+        ingestionNotice?: IngestionNotice;
+      },
+    ) => {
+      try {
+        const result = await worker.runAnalysis({
+          files,
+          repoName: options?.repoName,
+          sourceKind: options?.sourceKind || 'folder',
+          ingestionNotice: options?.ingestionNotice,
+        });
+        await commitAnalysisResult(result, null, true);
+      } catch {
+        // Error state is handled by worker hook
+      }
+    },
+    [worker, commitAnalysisResult],
+  );
+
+  const handleAnalyzeGitHub = useCallback(
+    async (repoUrl: string) => {
+      const signal = worker.beginUpload(`Fetching ${repoUrl} via GitHub API`);
+      try {
+        const fetched = await fetchGitHubRepository(repoUrl, {
+          signal,
+          onProgress: (pct, detail) => worker.updateProgress('Fetching GitHub repo', pct, detail),
+        });
+        const result = await worker.runAnalysis({
+          files: fetched.files,
+          repoName: fetched.repoName,
+          sourceKind: 'github',
+          sourceRef: fetched.sourceRef,
+          gitEvolution: fetched.gitEvolution,
+          ingestionNotice: fetched.notice,
+        });
+        await commitAnalysisResult(result, null, true);
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') {
+          worker.fail(err instanceof Error ? err.message : 'GitHub fetch failed.');
+        }
+      }
+    },
+    [worker, commitAnalysisResult],
+  );
+
+  const handleCompareGitHubRef = useCallback(
+    async (sha: string) => {
+      if (!analysis.sourceRef) return;
+      const signal = worker.beginUpload(`Fetching baseline commit ${sha.slice(0, 7)}`);
+      try {
+        const fetched = await fetchGitHubRepository(analysis.sourceRef, {
+          refOverride: sha,
+          signal,
+          onProgress: (pct, detail) => worker.updateProgress('Fetching commit snapshot', pct, detail),
+        });
+        const snap = await worker.runAnalysis({
+          files: fetched.files,
+          repoName: `${fetched.repoName}@${sha.slice(0, 7)}`,
+          sourceKind: 'github',
+          sourceRef: fetched.sourceRef,
+          gitEvolution: fetched.gitEvolution,
+          ingestionNotice: fetched.notice,
+        });
+        setBaselineSnapshot(snap);
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') {
+          worker.fail(err instanceof Error ? err.message : 'Could not fetch commit snapshot.');
+        }
+      }
+    },
+    [analysis.sourceRef, worker],
   );
 
   const handleSelectSample = useCallback((sampleId: string) => {
@@ -230,8 +382,9 @@ export function App() {
     const result = analyzeRepository(found.files, found.name);
     setActiveSampleId(found.id);
     setAnalysis(result);
-    setFilterMode('all');
+    setFilterCriteria((prev) => ({ ...prev, legacyFilter: 'all', language: 'ALL', searchQuery: '' }));
     setSelectedNodeId(result.nodes[0]?.id || null);
+    setSelectedEdge(null);
     setHoveredNodeId(null);
   }, []);
 
@@ -245,17 +398,37 @@ export function App() {
 
   const handleInspectFilter = useCallback(
     (filter: 'dead' | 'cycles' | 'complex', focusId?: string) => {
-      setFilterMode(filter);
+      setFilterCriteria((prev) => ({ ...prev, legacyFilter: filter }));
       if (focusId) setSelectedNodeId(focusId);
       jumpToSection('section-workspace');
     },
     [jumpToSection],
   );
 
+  const handleClearHistory = useCallback(async () => {
+    await clearAllStoredSnapshots();
+    setSnapshots([]);
+    setSelectedBaselineId('');
+    setBaselineSnapshot(null);
+  }, []);
+
   const selectedModule = useMemo(
     () => analysis.nodes.find((n) => n.id === selectedNodeId) || null,
     [analysis.nodes, selectedNodeId],
   );
+
+  // Change-impact highlighting sets for 3D scene
+  const { impactAffectedSet, impactDirectSet } = useMemo(() => {
+    if (visualizationMode !== 'change-impact' || !selectedNodeId) {
+      return { impactAffectedSet: null, impactDirectSet: null };
+    }
+    const sim = simulateChangeImpact(selectedNodeId, analysis.nodes);
+    if (!sim) return { impactAffectedSet: null, impactDirectSet: null };
+    return {
+      impactAffectedSet: new Set([sim.sourceFile, ...sim.allAffected]),
+      impactDirectSet: new Set([sim.sourceFile, ...sim.directDependents]),
+    };
+  }, [visualizationMode, selectedNodeId, analysis.nodes]);
 
   return (
     <div className="blueprint-grid" style={{ position: 'relative', minHeight: '100vh' }}>
@@ -284,8 +457,17 @@ export function App() {
           <LazyArchitectureStage
             analysis={analysis}
             selectedNodeId={selectedNodeId}
+            selectedEdgeId={selectedEdge?.id || null}
             hoveredNodeId={hoveredNodeId}
-            filterMode={filterMode}
+            visualizationMode={visualizationMode}
+            colorBy={colorBy}
+            filterCriteria={filterCriteria}
+            isolateNeighborhood={isolateNeighborhood}
+            impactAffectedSet={impactAffectedSet}
+            impactDirectSet={impactDirectSet}
+            showLabels3D={showLabels3D}
+            showClusters3D={showClusters3D}
+            cameraResetNonce={cameraResetNonce}
             onHoverNode={setHoveredNodeId}
             onSelectNode={(id) => {
               setSelectedNodeId(id);
@@ -293,6 +475,11 @@ export function App() {
                 jumpToSection('section-workspace');
               }
             }}
+            onDoubleClickNode={(id) => {
+              setSelectedNodeId(id);
+              setIsolateNeighborhood((prev) => (selectedNodeId === id ? !prev : true));
+            }}
+            onSelectEdge={setSelectedEdge}
             reducedMotion={reducedMotion}
             isCompactViewport={isCompactViewport}
             focusedExplorerMode={focusedExplorerMode}
@@ -300,73 +487,36 @@ export function App() {
         </Suspense>
       </div>
 
-      {/* 3D Orbit Floating Inspector HUD */}
+      {/* 3D Orbit Explorer HUD */}
       {focusedExplorerMode && (
-        <div
-          style={{
-            position: 'fixed',
-            bottom: '1.5rem',
-            left: '50%',
-            transform: 'translateX(-50%)',
-            zIndex: 45,
-            width: 'min(920px, calc(100vw - 2rem))',
-            background: 'rgba(11, 12, 14, 0.92)',
-            border: '1px solid var(--rule-strong)',
-            padding: '0.85rem 1.15rem',
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '0.85rem',
+        <OrbitExplorerHud
+          analysis={analysis}
+          selectedModule={selectedModule}
+          selectedEdge={selectedEdge}
+          visualizationMode={visualizationMode}
+          colorBy={colorBy}
+          filterCriteria={filterCriteria}
+          isolateNeighborhood={isolateNeighborhood}
+          showLabels3D={showLabels3D}
+          showClusters3D={showClusters3D}
+          onChangeMode={setVisualizationMode}
+          onChangeColorBy={setColorBy}
+          onChangeFilters={setFilterCriteria}
+          onToggleIsolate={() => setIsolateNeighborhood((v) => !v)}
+          onToggleLabels={() => setShowLabels3D((v) => !v)}
+          onToggleClusters={() => setShowClusters3D((v) => !v)}
+          onResetCamera={() => {
+            setIsolateNeighborhood(false);
+            setCameraResetNonce((n) => n + 1);
           }}
-        >
-          <div>
-            <div className="mono-meta" style={{ color: 'var(--accent-cyan)' }}>
-              3D ARCHITECTURE ORBIT · DRAG TO ROTATE · SCROLL TO ZOOM · CLICK NODE TO FOCUS
-            </div>
-            <div
-              style={{
-                fontFamily: 'var(--font-mono)',
-                fontSize: '0.82rem',
-                color: 'var(--ink-warm)',
-                marginTop: '0.2rem',
-              }}
-            >
-              {selectedModule
-                ? `${selectedModule.id} — LOC ${selectedModule.loc} · CPLX ${selectedModule.complexity} · ${selectedModule.imports.length} IMPORTS`
-                : `${analysis.repoName} (${analysis.stats.totalFiles} modules)`}
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            {(['all', 'dead', 'cycles', 'complex'] as const).map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                onClick={() => setFilterMode(mode)}
-                className="mono-meta"
-                style={{
-                  background: filterMode === mode ? 'var(--ink-warm)' : 'transparent',
-                  color: filterMode === mode ? 'var(--bg-obsidian)' : 'var(--ink-secondary)',
-                  border: '1px solid var(--rule-hairline)',
-                  padding: '0.35rem 0.65rem',
-                  cursor: 'pointer',
-                  minHeight: '34px',
-                }}
-              >
-                {mode}
-              </button>
-            ))}
-            <button
-              type="button"
-              className="arch-btn arch-btn--amber"
-              onClick={() => setFocusedExplorerMode(false)}
-              style={{ minHeight: '34px', padding: '0.35rem 0.85rem' }}
-            >
-              Return to Page
-            </button>
-          </div>
-        </div>
+          onSelectNode={setSelectedNodeId}
+          onOpenModuleInWorkspace={(id) => {
+            setSelectedNodeId(id);
+            setFocusedExplorerMode(false);
+            jumpToSection('section-workspace');
+          }}
+          onExitOrbit={() => setFocusedExplorerMode(false)}
+        />
       )}
 
       {/* Narrative Scroll Journey & Workspace */}
@@ -382,7 +532,12 @@ export function App() {
         <SectionIntro
           analysis={analysis}
           activeSampleId={activeSampleId}
+          status={worker.status}
+          progress={worker.progress}
+          workerError={worker.error}
           onAnalyzeFiles={handleAnalyzeFiles}
+          onAnalyzeGitHub={handleAnalyzeGitHub}
+          onCancel={worker.cancel}
           onSelectSample={handleSelectSample}
           onOpenExplorer={() => jumpToSection('section-workspace')}
           onScrollToTopology={() => jumpToSection('section-understand')}
@@ -403,18 +558,37 @@ export function App() {
           analysis={analysis}
           activeSampleId={activeSampleId}
           selectedNodeId={selectedNodeId}
-          filterMode={filterMode}
+          filterMode={filterCriteria.legacyFilter}
+          activeTab={workspaceTab}
+          snapshots={snapshots}
+          selectedBaselineId={selectedBaselineId}
+          baselineSnapshot={baselineSnapshot}
+          onChangeTab={setWorkspaceTab}
           onSelectNode={setSelectedNodeId}
-          onChangeFilter={setFilterMode}
+          onChangeFilter={(legacyFilter) =>
+            setFilterCriteria((prev) => ({ ...prev, legacyFilter }))
+          }
           onAnalyzeFiles={handleAnalyzeFiles}
           onSelectSample={handleSelectSample}
           onFocus3DOrbit={() => setFocusedExplorerMode(true)}
+          onVisualizeImpact3D={() => {
+            setVisualizationMode('change-impact');
+            setFocusedExplorerMode(true);
+          }}
+          onSelectBaselineId={setSelectedBaselineId}
+          onCompareGitHubRef={handleCompareGitHubRef}
+          onClearHistory={handleClearHistory}
         />
 
         <SectionFinale
           analysis={analysis}
           activeSampleId={activeSampleId}
+          status={worker.status}
+          progress={worker.progress}
+          workerError={worker.error}
           onAnalyzeFiles={handleAnalyzeFiles}
+          onAnalyzeGitHub={handleAnalyzeGitHub}
+          onCancel={worker.cancel}
           onSelectSample={handleSelectSample}
           onOpenExplorer={() => jumpToSection('section-workspace')}
           reducedMotion={reducedMotion}
@@ -441,10 +615,10 @@ export function App() {
           }}
         >
           <span className="mono-meta" style={{ color: 'var(--ink-muted)' }}>
-            DEADCODE · ARCHITECTURAL CARTOGRAPHY ENGINE
+            DEADCODE · CODEBASE ARCHAEOLOGIST
           </span>
           <span className="mono-meta" style={{ color: 'var(--ink-muted)' }}>
-            ALL PARSING EXECUTES CLIENT-SIDE · ZERO DATA LEAVES YOUR BROWSER
+            ALL PARSING EXECUTES CLIENT-SIDE · ZERO SOURCE CODE TRANSMITTED
           </span>
         </div>
       </footer>

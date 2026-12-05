@@ -344,3 +344,25 @@ body {
     display: none !important;
   }
 }
+
+@media print {
+  header,
+  footer,
+  #section-intro,
+  #section-understand,
+  #section-complexity,
+  #section-finale,
+  canvas {
+    display: none !important;
+  }
+  body,
+  #section-workspace {
+    background: #ffffff !important;
+    color: #111111 !important;
+  }
+  pre {
+    background: #f5f5f5 !important;
+    color: #111111 !important;
+    max-height: none !important;
+  }
+}

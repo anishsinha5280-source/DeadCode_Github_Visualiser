@@ -4,26 +4,74 @@ import {
   ChevronRight,
   Code2,
   Compass,
+  FileArchive,
   FileCode,
   Folder,
   FolderUp,
+  Info,
   Search,
 } from 'lucide-react';
-import type { FileTreeNode, ModuleNode, RawSourceFile, RepoAnalysis } from '../engine/types';
-import { readFileList } from '../engine/fileLoader';
+import type {
+  FileTreeNode,
+  IngestionNotice,
+  ModuleNode,
+  RawSourceFile,
+  RepoAnalysis,
+  StoredSnapshotSummary,
+} from '../analysis/types';
+import { readFileListWithNotice } from '../engine/fileLoader';
+import { readZipArchive } from '../features/upload/zipLoader';
 import { SAMPLE_REPOSITORIES } from '../engine/sampleRepos';
 import { TopologyMap } from './TopologyMap';
+import {
+  ComplexityPanel,
+  DeadCodePanel,
+  DuplicatesPanel,
+  HistoryComparePanel,
+  ImpactPanel,
+  ReportPanel,
+  SecurityPanel,
+  XRayPanel,
+} from '../features/intelligence-panels/WorkspacePanels';
+
+export type WorkspaceTab =
+  | 'topology'
+  | 'source'
+  | 'xray'
+  | 'dead-code'
+  | 'complexity'
+  | 'impact'
+  | 'duplicates'
+  | 'security'
+  | 'history'
+  | 'report';
 
 interface AnalysisWorkspaceProps {
   analysis: RepoAnalysis;
   activeSampleId: string | null;
   selectedNodeId: string | null;
   filterMode: 'all' | 'dead' | 'cycles' | 'complex';
+  activeTab: WorkspaceTab;
+  snapshots: StoredSnapshotSummary[];
+  selectedBaselineId: string;
+  baselineSnapshot: RepoAnalysis | null;
+  onChangeTab: (tab: WorkspaceTab) => void;
   onSelectNode: (id: string) => void;
   onChangeFilter: (filter: 'all' | 'dead' | 'cycles' | 'complex') => void;
-  onAnalyzeFiles: (files: RawSourceFile[], repoName?: string) => void;
+  onAnalyzeFiles: (
+    files: RawSourceFile[],
+    options?: {
+      repoName?: string;
+      sourceKind?: RepoAnalysis['sourceKind'];
+      ingestionNotice?: IngestionNotice;
+    },
+  ) => void;
   onSelectSample: (sampleId: string) => void;
   onFocus3DOrbit: () => void;
+  onVisualizeImpact3D: () => void;
+  onSelectBaselineId: (id: string) => void;
+  onCompareGitHubRef: (sha: string) => void;
+  onClearHistory: () => void;
 }
 
 function TreeBranch({
@@ -48,10 +96,11 @@ function TreeBranch({
     const matchesSearch =
       !searchTerm ||
       mod.id.toLowerCase().includes(searchTerm) ||
-      mod.exports.some((ex) => ex.toLowerCase().includes(searchTerm));
+      mod.exports.some((ex) => ex.toLowerCase().includes(searchTerm)) ||
+      mod.functions.some((fn) => fn.name.toLowerCase().includes(searchTerm));
     const matchesFilter =
       filterMode === 'all' ||
-      (filterMode === 'dead' && mod.isDead) ||
+      (filterMode === 'dead' && (mod.isDead || mod.deadFindingCount > 0)) ||
       (filterMode === 'cycles' && mod.inCycle) ||
       (filterMode === 'complex' && mod.complexity >= 35);
 
@@ -60,7 +109,7 @@ function TreeBranch({
     const isSelected = mod.id === selectedNodeId;
     const statusDot = mod.inCycle
       ? 'var(--accent-crimson)'
-      : mod.isDead
+      : mod.isDead || mod.securityFindingCount > 0
         ? 'var(--accent-amber)'
         : mod.isEntry
           ? 'var(--accent-cyan)'
@@ -156,25 +205,50 @@ export function AnalysisWorkspace({
   activeSampleId,
   selectedNodeId,
   filterMode,
+  activeTab,
+  snapshots,
+  selectedBaselineId,
+  baselineSnapshot,
+  onChangeTab,
   onSelectNode,
   onChangeFilter,
   onAnalyzeFiles,
   onSelectSample,
   onFocus3DOrbit,
+  onVisualizeImpact3D,
+  onSelectBaselineId,
+  onCompareGitHubRef,
+  onClearHistory,
 }: AnalysisWorkspaceProps) {
   const [search, setSearch] = useState('');
-  const [centerTab, setCenterTab] = useState<'topology' | 'source'>('topology');
   const folderRef = useRef<HTMLInputElement>(null);
+  const zipRef = useRef<HTMLInputElement>(null);
 
   const selectedModule: ModuleNode | null = useMemo(() => {
     if (!selectedNodeId) return analysis.nodes[0] || null;
     return analysis.nodes.find((n) => n.id === selectedNodeId) || analysis.nodes[0] || null;
   }, [selectedNodeId, analysis.nodes]);
 
+  const moduleDeadFindings = useMemo(
+    () =>
+      selectedModule
+        ? analysis.deadCodeFindings.filter((f) => f.filePath === selectedModule.id)
+        : [],
+    [analysis.deadCodeFindings, selectedModule],
+  );
+
+  const moduleSecurityFindings = useMemo(
+    () =>
+      selectedModule
+        ? analysis.securityFindings.filter((f) => f.filePath === selectedModule.id)
+        : [],
+    [analysis.securityFindings, selectedModule],
+  );
+
   const filterCounts = useMemo(
     () => ({
       all: analysis.nodes.length,
-      dead: analysis.nodes.filter((n) => n.isDead).length,
+      dead: analysis.nodes.filter((n) => n.isDead || n.deadFindingCount > 0).length,
       cycles: analysis.nodes.filter((n) => n.inCycle).length,
       complex: analysis.nodes.filter((n) => n.complexity >= 35).length,
     }),
@@ -183,9 +257,28 @@ export function AnalysisWorkspace({
 
   const handleFolderUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;
-    const files = await readFileList(e.target.files);
-    if (files.length > 0) onAnalyzeFiles(files);
+    const res = await readFileListWithNotice(e.target.files);
+    if (res.files.length > 0) {
+      onAnalyzeFiles(res.files, { sourceKind: 'folder', ingestionNotice: res.notice });
+    }
     e.target.value = '';
+  };
+
+  const handleZipUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const res = await readZipArchive(file);
+      if (res.files.length > 0) {
+        onAnalyzeFiles(res.files, {
+          repoName: res.repoName,
+          sourceKind: 'zip',
+          ingestionNotice: res.notice,
+        });
+      }
+    } finally {
+      e.target.value = '';
+    }
   };
 
   const folderAttrs = {
@@ -194,6 +287,24 @@ export function AnalysisWorkspace({
   } as InputHTMLAttributes<HTMLInputElement>;
 
   const searchLower = search.trim().toLowerCase();
+
+  const jumpToSource = (id: string) => {
+    onSelectNode(id);
+    onChangeTab('source');
+  };
+
+  const tabs: Array<{ id: WorkspaceTab; label: string }> = [
+    { id: 'topology', label: 'Topology Map' },
+    { id: 'source', label: 'Source Code' },
+    { id: 'xray', label: 'X-Ray' },
+    { id: 'dead-code', label: `Dead Code (${analysis.deadCodeFindings.length})` },
+    { id: 'complexity', label: 'Complexity' },
+    { id: 'impact', label: 'Impact' },
+    { id: 'duplicates', label: `Duplicates (${analysis.duplicateBlocks.length})` },
+    { id: 'security', label: `Security (${analysis.securityFindings.length})` },
+    { id: 'history', label: 'Git & Diff' },
+    { id: 'report', label: 'Report' },
+  ];
 
   return (
     <section
@@ -216,19 +327,19 @@ export function AnalysisWorkspace({
             alignItems: 'flex-end',
             justifyContent: 'space-between',
             gap: '1.25rem',
-            marginBottom: '1.75rem',
+            marginBottom: '1.25rem',
           }}
         >
           <div>
             <span className="mono-meta" style={{ color: 'var(--accent-cyan)', display: 'block', marginBottom: '0.5rem' }}>
-              INTERACTIVE REPOSITORY EXPLORER
+              INTERACTIVE REPOSITORY EXPLORER · {analysis.sourceKind.toUpperCase()}
             </span>
             <h2 className="display-section" style={{ fontSize: 'clamp(1.85rem, 3.3vw, 2.85rem)' }}>
               {analysis.repoName}
             </h2>
           </div>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.6rem' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.55rem' }}>
             <input
               ref={folderRef}
               type="file"
@@ -237,6 +348,14 @@ export function AnalysisWorkspace({
               style={{ display: 'none' }}
               onChange={handleFolderUpload}
               aria-label="Upload folder in workspace"
+            />
+            <input
+              ref={zipRef}
+              type="file"
+              accept=".zip,application/zip"
+              style={{ display: 'none' }}
+              onChange={handleZipUpload}
+              aria-label="Upload ZIP in workspace"
             />
             {SAMPLE_REPOSITORIES.map((repo) => (
               <button
@@ -260,10 +379,20 @@ export function AnalysisWorkspace({
               type="button"
               className="arch-btn"
               onClick={() => folderRef.current?.click()}
-              style={{ minHeight: '38px', padding: '0.4rem 0.9rem' }}
+              style={{ minHeight: '38px', padding: '0.4rem 0.85rem' }}
             >
               <FolderUp size={14} />
-              Load Folder
+              Folder
+            </button>
+
+            <button
+              type="button"
+              className="arch-btn"
+              onClick={() => zipRef.current?.click()}
+              style={{ minHeight: '38px', padding: '0.4rem 0.85rem' }}
+            >
+              <FileArchive size={14} />
+              ZIP
             </button>
 
             <button
@@ -278,23 +407,54 @@ export function AnalysisWorkspace({
           </div>
         </div>
 
+        {/* Partial Analysis Notice */}
+        {analysis.ingestionNotice.partial && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.55rem',
+              padding: '0.6rem 0.85rem',
+              border: '1px solid rgba(245, 166, 35, 0.45)',
+              background: 'var(--accent-amber-dim)',
+              fontFamily: 'var(--font-mono)',
+              fontSize: '0.72rem',
+              color: 'var(--ink-warm)',
+              marginBottom: '1rem',
+            }}
+          >
+            <Info size={14} color="var(--accent-amber)" style={{ flexShrink: 0 }} />
+            <span>
+              Partial Analysis ({analysis.ingestionNotice.skippedCount} skipped):{' '}
+              {analysis.ingestionNotice.reasons.join(' ')}
+            </span>
+          </div>
+        )}
+
         {/* Telemetry Summary Strip */}
         <div className="telemetry-strip">
           {[
-            { label: 'Health Index', val: `${analysis.stats.healthScore}/100`, color: 'var(--accent-cyan)' },
-            { label: 'Modules', val: String(analysis.stats.totalFiles), color: 'var(--ink-warm)' },
+            { label: 'Intel Score', val: `${analysis.stats.healthScore}/100`, color: 'var(--accent-cyan)' },
+            { label: 'Files', val: String(analysis.stats.totalFiles), color: 'var(--ink-warm)' },
             { label: 'Total LOC', val: analysis.stats.totalLoc.toLocaleString(), color: 'var(--ink-warm)' },
             {
-              label: 'Dead Modules',
-              val: String(analysis.stats.deadModuleCount),
-              color: analysis.stats.deadModuleCount > 0 ? 'var(--accent-amber)' : 'var(--ink-warm)',
+              label: 'Dead Signals',
+              val: String(analysis.stats.deadFindingCount),
+              color: analysis.stats.deadFindingCount > 0 ? 'var(--accent-amber)' : 'var(--ink-warm)',
             },
             {
               label: 'Cycles',
               val: String(analysis.stats.cycleCount),
               color: analysis.stats.cycleCount > 0 ? 'var(--accent-crimson)' : 'var(--accent-cyan)',
             },
-            { label: 'Avg Complexity', val: String(analysis.stats.avgComplexity), color: 'var(--ink-warm)' },
+            {
+              label: 'Security',
+              val: String(analysis.stats.securityFindingCount),
+              color:
+                analysis.stats.securityFindingCount > 0
+                  ? 'var(--accent-crimson)'
+                  : 'var(--ink-warm)',
+            },
           ].map((stat) => (
             <div key={stat.label} className="telemetry-cell">
               <div className="mono-meta" style={{ color: 'var(--ink-muted)', marginBottom: '0.25rem' }}>
@@ -341,8 +501,8 @@ export function AnalysisWorkspace({
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Filter path or export..."
-                  aria-label="Filter modules by path or export"
+                  placeholder="Search path, fn, export..."
+                  aria-label="Filter modules by path, function, or export"
                   style={{
                     background: 'transparent',
                     border: 'none',
@@ -388,7 +548,7 @@ export function AnalysisWorkspace({
               </div>
             </div>
 
-            <div style={{ maxHeight: '510px', overflowY: 'auto', paddingBlock: '0.4rem' }}>
+            <div style={{ maxHeight: '560px', overflowY: 'auto', paddingBlock: '0.4rem' }}>
               <TreeBranch
                 node={analysis.fileTree}
                 depth={0}
@@ -400,7 +560,7 @@ export function AnalysisWorkspace({
             </div>
           </div>
 
-          {/* Center Pane: Topology Map / Source Code */}
+          {/* Center Pane: Analysis Views */}
           <div className="workspace-pane" style={{ display: 'flex', flexDirection: 'column' }}>
             <div
               style={{
@@ -408,74 +568,53 @@ export function AnalysisWorkspace({
                 flexWrap: 'wrap',
                 alignItems: 'center',
                 justifyContent: 'space-between',
-                gap: '0.5rem',
-                padding: '0.55rem 0.9rem',
+                gap: '0.4rem',
+                padding: '0.55rem 0.85rem',
                 borderBottom: '1px solid var(--rule-hairline)',
                 background: 'var(--bg-graphite)',
               }}
             >
-              <div style={{ display: 'flex', gap: '0.4rem', flexShrink: 0 }}>
-                <button
-                  type="button"
-                  onClick={() => setCenterTab('topology')}
-                  className="mono-meta"
-                  style={{
-                    background: centerTab === 'topology' ? 'var(--accent-cyan-dim)' : 'transparent',
-                    color: centerTab === 'topology' ? 'var(--accent-cyan)' : 'var(--ink-secondary)',
-                    border: `1px solid ${centerTab === 'topology' ? 'var(--accent-cyan)' : 'var(--rule-hairline)'}`,
-                    padding: '0.35rem 0.7rem',
-                    cursor: 'pointer',
-                    minHeight: '32px',
-                  }}
-                >
-                  Topology Map
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCenterTab('source')}
-                  className="mono-meta"
-                  style={{
-                    background: centerTab === 'source' ? 'var(--accent-cyan-dim)' : 'transparent',
-                    color: centerTab === 'source' ? 'var(--accent-cyan)' : 'var(--ink-secondary)',
-                    border: `1px solid ${centerTab === 'source' ? 'var(--accent-cyan)' : 'var(--rule-hairline)'}`,
-                    padding: '0.35rem 0.7rem',
-                    cursor: 'pointer',
-                    minHeight: '32px',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '0.4rem',
-                  }}
-                >
-                  <Code2 size={13} />
-                  Source Code
-                </button>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.32rem' }}>
+                {tabs.map((t) => {
+                  const active = activeTab === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => onChangeTab(t.id)}
+                      className="mono-meta"
+                      style={{
+                        background: active ? 'var(--accent-cyan-dim)' : 'transparent',
+                        color: active ? 'var(--accent-cyan)' : 'var(--ink-secondary)',
+                        border: `1px solid ${active ? 'var(--accent-cyan)' : 'var(--rule-hairline)'}`,
+                        padding: '0.3rem 0.58rem',
+                        cursor: 'pointer',
+                        minHeight: '30px',
+                        fontSize: '0.64rem',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '0.3rem',
+                      }}
+                    >
+                      {t.id === 'source' && <Code2 size={12} />}
+                      {t.label}
+                    </button>
+                  );
+                })}
               </div>
-
-              <span
-                className="mono-meta"
-                style={{
-                  color: 'var(--ink-muted)',
-                  minWidth: 0,
-                  maxWidth: '100%',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-                title={selectedModule?.id}
-              >
-                {selectedModule ? selectedModule.id : 'SELECT A MODULE'}
-              </span>
             </div>
 
-            <div style={{ flex: 1, minHeight: '470px', overflow: 'auto' }}>
-              {centerTab === 'topology' ? (
+            <div style={{ flex: 1, minHeight: '510px', maxHeight: '610px', overflow: 'auto' }}>
+              {activeTab === 'topology' && (
                 <TopologyMap
                   analysis={analysis}
                   selectedNodeId={selectedModule?.id || null}
                   filterMode={filterMode}
                   onSelectNode={onSelectNode}
                 />
-              ) : selectedModule ? (
+              )}
+
+              {activeTab === 'source' && selectedModule && (
                 <pre
                   style={{
                     margin: 0,
@@ -506,62 +645,122 @@ export function AnalysisWorkspace({
                     </div>
                   ))}
                 </pre>
-              ) : null}
+              )}
+
+              {activeTab === 'xray' && (
+                <XRayPanel analysis={analysis} onSelectNode={onSelectNode} />
+              )}
+
+              {activeTab === 'dead-code' && (
+                <DeadCodePanel analysis={analysis} onSelectNodeAndSource={jumpToSource} />
+              )}
+
+              {activeTab === 'complexity' && (
+                <ComplexityPanel analysis={analysis} onSelectNodeAndSource={jumpToSource} />
+              )}
+
+              {activeTab === 'impact' && (
+                <ImpactPanel
+                  analysis={analysis}
+                  selectedNodeId={selectedModule?.id || null}
+                  onSelectNode={onSelectNode}
+                  onVisualizeImpact3D={onVisualizeImpact3D}
+                />
+              )}
+
+              {activeTab === 'duplicates' && (
+                <DuplicatesPanel analysis={analysis} onSelectNodeAndSource={jumpToSource} />
+              )}
+
+              {activeTab === 'security' && (
+                <SecurityPanel analysis={analysis} onSelectNodeAndSource={jumpToSource} />
+              )}
+
+              {activeTab === 'history' && (
+                <HistoryComparePanel
+                  analysis={analysis}
+                  snapshots={snapshots}
+                  selectedBaselineId={selectedBaselineId}
+                  baselineSnapshot={baselineSnapshot}
+                  onSelectBaselineId={onSelectBaselineId}
+                  onCompareGitHubRef={onCompareGitHubRef}
+                  onClearHistory={onClearHistory}
+                />
+              )}
+
+              {activeTab === 'report' && <ReportPanel analysis={analysis} />}
             </div>
           </div>
 
-          {/* Right Pane: Module Telemetry Inspector */}
-          <div className="workspace-pane" style={{ padding: '1rem', overflowY: 'auto', maxHeight: '580px' }}>
+          {/* Right Pane: 10-Point Module Inspector */}
+          <div className="workspace-pane" style={{ padding: '1rem', overflowY: 'auto', maxHeight: '660px' }}>
             {selectedModule ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
-                <div style={{ borderBottom: '1px solid var(--rule-hairline)', paddingBottom: '0.85rem' }}>
-                  <div className="mono-meta" style={{ color: 'var(--ink-muted)', marginBottom: '0.3rem' }}>
-                    MODULE INSPECTOR
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                {/* 1. File Information */}
+                <div style={{ borderBottom: '1px solid var(--rule-hairline)', paddingBottom: '0.8rem' }}>
+                  <div className="mono-meta" style={{ color: 'var(--ink-muted)', marginBottom: '0.25rem' }}>
+                    MODULE INSPECTOR · {selectedModule.language}
                   </div>
                   <div
                     style={{
                       fontFamily: 'var(--font-mono)',
-                      fontSize: '0.84rem',
+                      fontSize: '0.82rem',
                       fontWeight: 600,
                       color: 'var(--ink-warm)',
                       wordBreak: 'break-all',
-                      marginBottom: '0.6rem',
+                      marginBottom: '0.5rem',
                     }}
                   >
                     {selectedModule.id}
                   </div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
                     <span
                       className="mono-meta"
                       style={{
-                        padding: '0.2rem 0.5rem',
+                        padding: '0.18rem 0.45rem',
                         border: '1px solid var(--rule-hairline)',
                         color: 'var(--ink-secondary)',
+                        fontSize: '0.62rem',
                       }}
                     >
-                      {selectedModule.layer}
+                      {selectedModule.layer} · depth {selectedModule.dependencyDepth}
                     </span>
+                    {selectedModule.isHub && (
+                      <span
+                        className="mono-meta"
+                        style={{
+                          padding: '0.18rem 0.45rem',
+                          border: '1px solid var(--accent-cyan)',
+                          color: 'var(--accent-cyan)',
+                          fontSize: '0.62rem',
+                        }}
+                      >
+                        HUB
+                      </span>
+                    )}
                     {selectedModule.isDead && (
                       <span
                         className="mono-meta"
                         style={{
-                          padding: '0.2rem 0.5rem',
+                          padding: '0.18rem 0.45rem',
                           background: 'var(--accent-amber-dim)',
                           border: '1px solid var(--accent-amber)',
                           color: 'var(--accent-amber)',
+                          fontSize: '0.62rem',
                         }}
                       >
-                        DEAD / UNREACHABLE
+                        UNREACHABLE
                       </span>
                     )}
                     {selectedModule.inCycle && (
                       <span
                         className="mono-meta"
                         style={{
-                          padding: '0.2rem 0.5rem',
+                          padding: '0.18rem 0.45rem',
                           background: 'var(--accent-crimson-dim)',
                           border: '1px solid var(--accent-crimson)',
                           color: 'var(--accent-crimson)',
+                          fontSize: '0.62rem',
                         }}
                       >
                         IN CYCLE
@@ -570,39 +769,64 @@ export function AnalysisWorkspace({
                   </div>
                 </div>
 
-                {/* Metrics */}
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
-                  <div style={{ border: '1px solid var(--rule-hairline)', padding: '0.65rem' }}>
-                    <div className="mono-meta" style={{ color: 'var(--ink-muted)' }}>Lines</div>
-                    <div className="tabular-nums" style={{ fontFamily: 'var(--font-display)', fontSize: '1.3rem', fontWeight: 600 }}>
-                      {selectedModule.loc}
+                {/* 6. Complexity & Coupling Metrics */}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.55rem' }}>
+                  <div style={{ border: '1px solid var(--rule-hairline)', padding: '0.55rem' }}>
+                    <div className="mono-meta" style={{ color: 'var(--ink-muted)', fontSize: '0.62rem' }}>Lines / Size</div>
+                    <div className="tabular-nums" style={{ fontFamily: 'var(--font-display)', fontSize: '1.1rem', fontWeight: 600 }}>
+                      {selectedModule.loc}L · {(selectedModule.sizeBytes / 1024).toFixed(1)}KB
                     </div>
                   </div>
-                  <div style={{ border: '1px solid var(--rule-hairline)', padding: '0.65rem' }}>
-                    <div className="mono-meta" style={{ color: 'var(--ink-muted)' }}>Complexity</div>
+                  <div style={{ border: '1px solid var(--rule-hairline)', padding: '0.55rem' }}>
+                    <div className="mono-meta" style={{ color: 'var(--ink-muted)', fontSize: '0.62rem' }}>Cplx / Nesting</div>
                     <div
                       className="tabular-nums"
                       style={{
                         fontFamily: 'var(--font-display)',
-                        fontSize: '1.3rem',
+                        fontSize: '1.1rem',
                         fontWeight: 600,
                         color: selectedModule.complexity >= 35 ? 'var(--accent-amber)' : 'var(--ink-warm)',
                       }}
                     >
-                      {selectedModule.complexity}
+                      {selectedModule.complexity} · D{selectedModule.maxNesting}
                     </div>
                   </div>
                 </div>
 
-                {/* Dead Exports */}
+                {/* 2. Functions and Classes */}
                 <div>
-                  <div className="mono-meta" style={{ color: 'var(--ink-muted)', marginBottom: '0.45rem' }}>
-                    EXPORTS ({selectedModule.exports.length}) · DEAD ({selectedModule.deadExports.length})
+                  <div className="mono-meta" style={{ color: 'var(--ink-muted)', marginBottom: '0.35rem', fontSize: '0.64rem' }}>
+                    FUNCTIONS ({selectedModule.functions.length}) · CLASSES ({selectedModule.classes.length})
+                  </div>
+                  {selectedModule.functions.length === 0 && selectedModule.classes.length === 0 ? (
+                    <div className="mono-meta" style={{ color: 'var(--ink-faint)', fontSize: '0.66rem' }}>
+                      No functions/classes extracted
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', maxHeight: '110px', overflowY: 'auto' }}>
+                      {selectedModule.classes.map((c) => (
+                        <div key={`cls-${c.name}:${c.line}`} className="mono-meta" style={{ fontSize: '0.66rem', color: 'var(--accent-cyan)', textTransform: 'none' }}>
+                          class {c.name} (L{c.line}, {c.methodCount}m)
+                        </div>
+                      ))}
+                      {selectedModule.functions.map((f) => (
+                        <div key={`fn-${f.name}:${f.line}`} className="mono-meta" style={{ fontSize: '0.66rem', color: 'var(--ink-secondary)', textTransform: 'none' }}>
+                          {f.name}() L{f.line} · cplx {f.complexity} · {f.loc}L
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* 3. Exports */}
+                <div>
+                  <div className="mono-meta" style={{ color: 'var(--ink-muted)', marginBottom: '0.35rem', fontSize: '0.64rem' }}>
+                    EXPORTS ({selectedModule.exports.length}) · UNUSED ({selectedModule.deadExports.length})
                   </div>
                   {selectedModule.exports.length === 0 ? (
-                    <div className="mono-meta" style={{ color: 'var(--ink-faint)' }}>No named exports</div>
+                    <div className="mono-meta" style={{ color: 'var(--ink-faint)', fontSize: '0.66rem' }}>No named exports</div>
                   ) : (
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.3rem' }}>
                       {selectedModule.exports.map((exp) => {
                         const isUnused = selectedModule.deadExports.includes(exp);
                         return (
@@ -610,14 +834,14 @@ export function AnalysisWorkspace({
                             key={exp}
                             className="mono-meta"
                             style={{
-                              padding: '0.22rem 0.48rem',
+                              padding: '0.18rem 0.42rem',
                               border: `1px solid ${isUnused ? 'var(--accent-amber)' : 'var(--rule-hairline)'}`,
                               color: isUnused ? 'var(--accent-amber)' : 'var(--ink-secondary)',
                               textTransform: 'none',
+                              fontSize: '0.65rem',
                             }}
                           >
                             {exp}
-                            {isUnused ? ' (unused)' : ''}
                           </span>
                         );
                       })}
@@ -625,70 +849,90 @@ export function AnalysisWorkspace({
                   )}
                 </div>
 
-                {/* Outbound Imports */}
+                {/* 4 & 5. Outbound / Inbound Dependencies */}
                 <div>
-                  <div className="mono-meta" style={{ color: 'var(--ink-muted)', marginBottom: '0.45rem' }}>
-                    IMPORTS ({selectedModule.imports.length})
+                  <div className="mono-meta" style={{ color: 'var(--ink-muted)', marginBottom: '0.35rem', fontSize: '0.64rem' }}>
+                    OUTBOUND ({selectedModule.imports.length}) · INBOUND ({selectedModule.importedBy.length}) · I={selectedModule.instability}
                   </div>
-                  {selectedModule.imports.length === 0 ? (
-                    <div className="mono-meta" style={{ color: 'var(--ink-faint)' }}>Leaf module (0 internal imports)</div>
-                  ) : (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
-                      {selectedModule.imports.map((dep) => (
-                        <button
-                          key={dep}
-                          type="button"
-                          onClick={() => onSelectNode(dep)}
-                          style={{
-                            background: 'transparent',
-                            border: '1px solid var(--rule-hairline)',
-                            padding: '0.35rem 0.55rem',
-                            color: 'var(--accent-cyan)',
-                            fontFamily: 'var(--font-mono)',
-                            fontSize: '0.72rem',
-                            textAlign: 'left',
-                            cursor: 'pointer',
-                          }}
-                        >
-                          → {dep}
-                        </button>
-                      ))}
-                    </div>
-                  )}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+                    {selectedModule.imports.map((dep) => (
+                      <button
+                        key={`out-${dep}`}
+                        type="button"
+                        onClick={() => onSelectNode(dep)}
+                        style={{
+                          background: 'transparent',
+                          border: '1px solid var(--rule-hairline)',
+                          padding: '0.28rem 0.5rem',
+                          color: 'var(--accent-cyan)',
+                          fontFamily: 'var(--font-mono)',
+                          fontSize: '0.69rem',
+                          textAlign: 'left',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        → {dep}
+                      </button>
+                    ))}
+                    {selectedModule.importedBy.map((dep) => (
+                      <button
+                        key={`in-${dep}`}
+                        type="button"
+                        onClick={() => onSelectNode(dep)}
+                        style={{
+                          background: 'transparent',
+                          border: '1px solid var(--rule-hairline)',
+                          padding: '0.28rem 0.5rem',
+                          color: 'var(--ink-warm)',
+                          fontFamily: 'var(--font-mono)',
+                          fontSize: '0.69rem',
+                          textAlign: 'left',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        ← {dep}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
-                {/* Inbound Dependents */}
-                <div>
-                  <div className="mono-meta" style={{ color: 'var(--ink-muted)', marginBottom: '0.45rem' }}>
-                    IMPORTED BY ({selectedModule.importedBy.length})
+                {/* 7 & 8. Dead Code & Security Findings for Module */}
+                {(moduleDeadFindings.length > 0 || moduleSecurityFindings.length > 0) && (
+                  <div style={{ borderTop: '1px solid var(--rule-hairline)', paddingTop: '0.65rem' }}>
+                    <div className="mono-meta" style={{ color: 'var(--accent-amber)', marginBottom: '0.35rem', fontSize: '0.64rem' }}>
+                      MODULE FINDINGS ({moduleDeadFindings.length + moduleSecurityFindings.length})
+                    </div>
+                    {moduleSecurityFindings.map((s) => (
+                      <div key={s.id} style={{ fontFamily: 'var(--font-mono)', fontSize: '0.68rem', color: 'var(--accent-crimson)', marginBottom: '0.25rem' }}>
+                        [{s.severity.toUpperCase()}] L{s.line}: {s.ruleId}
+                      </div>
+                    ))}
+                    {moduleDeadFindings.map((d) => (
+                      <div key={d.id} style={{ fontFamily: 'var(--font-mono)', fontSize: '0.68rem', color: 'var(--accent-amber)', marginBottom: '0.25rem' }}>
+                        [{d.label}] L{d.line}: {d.symbol} ({d.kind})
+                      </div>
+                    ))}
                   </div>
-                  {selectedModule.importedBy.length === 0 ? (
-                    <div className="mono-meta" style={{ color: selectedModule.isDead ? 'var(--accent-amber)' : 'var(--ink-faint)' }}>
-                      {selectedModule.isEntry ? 'Root Entrypoint' : 'No inbound references'}
-                    </div>
-                  ) : (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
-                      {selectedModule.importedBy.map((dep) => (
-                        <button
-                          key={dep}
-                          type="button"
-                          onClick={() => onSelectNode(dep)}
-                          style={{
-                            background: 'transparent',
-                            border: '1px solid var(--rule-hairline)',
-                            padding: '0.35rem 0.55rem',
-                            color: 'var(--ink-warm)',
-                            fontFamily: 'var(--font-mono)',
-                            fontSize: '0.72rem',
-                            textAlign: 'left',
-                            cursor: 'pointer',
-                          }}
-                        >
-                          ← {dep}
-                        </button>
-                      ))}
-                    </div>
-                  )}
+                )}
+
+                {/* 10. Source Code & Impact Navigation */}
+                <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="arch-btn"
+                    style={{ flex: 1, minHeight: '34px', padding: '0.3rem 0.55rem', fontSize: '0.66rem' }}
+                    onClick={() => onChangeTab('source')}
+                  >
+                    View Source
+                  </button>
+                  <button
+                    type="button"
+                    className="arch-btn"
+                    style={{ flex: 1, minHeight: '34px', padding: '0.3rem 0.55rem', fontSize: '0.66rem' }}
+                    onClick={() => onChangeTab('impact')}
+                  >
+                    Simulate Impact
+                  </button>
                 </div>
               </div>
             ) : (

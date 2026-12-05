@@ -410,4 +410,92 @@ export function formatSwiftMt103(amount: number) {
       },
     ],
   },
+  {
+    id: 'pulse-py-api',
+    name: 'pulse-py-api',
+    label: 'pulse-py-api (Python Service)',
+    summary: 'Python service with FastAPI-style routes, cycle, dead code & security checks',
+    files: [
+      {
+        path: 'requirements.txt',
+        content: `fastapi==0.110.0
+pyyaml==5.3.1
+pydantic==2.6.0
+`,
+      },
+      {
+        path: 'src/main.py',
+        content: `from .routes.orders import handle_order
+from .utils.metrics import record_boot
+
+def start_app():
+    record_boot()
+    return handle_order("ord-1", 42.0)
+
+if __name__ == "__main__":
+    start_app()
+`,
+      },
+      {
+        path: 'src/routes/orders.py',
+        content: `from ..services.pricing import compute_total
+from ..utils.unused_helper import noop_helper
+import yaml
+
+def handle_order(order_id, amount):
+    if amount <= 0:
+        return {"error": "invalid"}
+        unreachable_flag = True
+    total = compute_total(amount)
+    return {"id": order_id, "total": total}
+`,
+      },
+      {
+        path: 'src/services/pricing.py',
+        content: `from .tax import apply_tax
+
+def compute_total(amount):
+    if amount > 1000:
+        return apply_tax(amount * 0.9)
+    return apply_tax(amount)
+`,
+      },
+      {
+        path: 'src/services/tax.py',
+        content: `from .pricing import compute_total
+
+def apply_tax(subtotal):
+    if subtotal < 0:
+        return compute_total(0)
+    return round(subtotal * 1.18, 2)
+`,
+      },
+      {
+        path: 'src/utils/metrics.py',
+        content: `import hashlib
+
+def record_boot():
+    digest = hashlib.md5(b"boot").hexdigest()
+    return digest
+`,
+      },
+      {
+        path: 'src/utils/unused_helper.py',
+        content: `def noop_helper():
+    return None
+
+def orphaned_formatter(val):
+    return str(val).strip()
+`,
+      },
+      {
+        path: 'src/legacy/deprecated_job.py',
+        content: `import pickle
+
+def run_legacy_blob(raw_bytes):
+    return pickle.loads(raw_bytes)
+`,
+      },
+    ],
+  },
 ];
